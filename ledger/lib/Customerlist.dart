@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'Addcustomer.dart';
 import 'CustomerDetailScreen.dart';
 import 'widgets/AppBottomBar.dart';
+import 'data/replay_latest.dart';
 
 class CustomerListScreen extends StatefulWidget {
   const CustomerListScreen({super.key});
@@ -40,11 +41,9 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
   Stream<QuerySnapshot>? _customersStream;
   String? _customersStreamKey;
 
-  /// Memoised outstanding-balance futures, keyed by customer id. Previously a
-  /// fresh `_calculateOutstanding()` query fired for every row on every
-  /// rebuild AND every scroll frame (N+1 reads per frame). Holding the Future
-  /// keeps each customer to a single read until the data is invalidated.
-  final Map<String, Future<double>> _outstandingCache = {};
+  /// Live balance stream per customer ("shop|customerId|opening"), shared
+  /// across rebuilds so scrolling/searching doesn't resubscribe.
+  final Map<String, Stream<double>> _balanceStreams = {};
 
   /// Last balance shown per customer ("shop|customerId" -> amount), kept in
   /// memory and on the phone. Rows show it instantly instead of a loading
@@ -252,7 +251,7 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
     }
     if (_customersStreamKey != shopCollection || _customersStream == null) {
       _customersStreamKey = shopCollection;
-      _outstandingCache.clear();
+      _balanceStreams.clear();
       _customersStream = FirebaseFirestore.instance
           .collection(shopCollection)
           .doc('customers')
@@ -261,35 +260,6 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
           .snapshots();
     }
     return _customersStream!;
-  }
-
-  /// Stable per-customer Future so the row's FutureBuilder does not refire on
-  /// rebuild/scroll.
-  ///
-  /// The cache key folds in `lastTransaction` and `openingAmount`, so when the
-  /// customer document changes (a transaction was added, opening balance
-  /// edited) the customers stream emits, the key changes, and the balance is
-  /// recomputed — no stale figures, but no redundant reads either.
-  Future<double> _outstandingFor(
-    String customerId,
-    double openingAmount,
-    Timestamp? lastTransaction, [
-    Timestamp? txnChangedAt,
-  ]) {
-    // txnChangedAt is set when an entry is edited/deleted from the ledger,
-    // so the balance is recalculated even though no new entry was added.
-    final key =
-        '$customerId|${lastTransaction?.microsecondsSinceEpoch ?? 0}|'
-        '${txnChangedAt?.microsecondsSinceEpoch ?? 0}|$openingAmount';
-    final cached = _outstandingCache[key];
-    if (cached != null) return cached;
-
-    // Keep only the newest entry per customer so the map cannot grow without
-    // bound as documents change.
-    _outstandingCache.removeWhere((k, _) => k.startsWith('$customerId|'));
-    final future = _calculateOutstanding(customerId, openingAmount);
-    _outstandingCache[key] = future;
-    return future;
   }
 
   @override
@@ -327,7 +297,7 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
 
   Future<void> _handleRefresh() async {
     // Drop the memoised balances so pull-to-refresh actually refetches them.
-    _outstandingCache.clear();
+    _balanceStreams.clear();
     if (mounted) setState(() {});
   }
 
@@ -351,39 +321,51 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
     return "₹${format.format(numAmount)}";
   }
 
-  Future<double> _calculateOutstanding(
-    String customerId,
-    double openingAmount,
-  ) async {
-    // Add up the entries exactly like the Customer details and Balance
-    // details pages do, so the list can never show a different figure.
-    // (Server-side sum queries were unreliable on the client's phones and
-    // left the list showing just the opening amount.) Works offline too.
-    try {
-      final snap = await FirebaseFirestore.instance
-          .collection(_selectedShopCollection!)
+  /// Live outstanding balance for one customer.
+  ///
+  /// It LISTENS to the customer's entries (same as the Customer details
+  /// page) instead of reading them once. A one-time read could be answered
+  /// from the phone's saved copy while the connection was unstable, missing
+  /// entries made on another phone, and the list then kept that wrong figure.
+  /// A listener corrects itself as soon as the server answers and stays live.
+  ///
+  /// Uses the same entries (orderBy createdAt) and formula as the Customer
+  /// details and Balance details pages, so all screens show the same amount.
+  Stream<double> _balanceStreamFor(String customerId, double openingAmount) {
+    final shop = _selectedShopCollection!;
+    final key = '$shop|$customerId|$openingAmount';
+    final existing = _balanceStreams[key];
+    if (existing != null) return existing;
+
+    // Opening amount changed: drop the old stream for this customer.
+    _balanceStreams.removeWhere((k, _) => k.startsWith('$shop|$customerId|'));
+
+    final stream = replayLatest(
+      FirebaseFirestore.instance
+          .collection(shop)
           .doc('customers')
           .collection('list')
           .doc(customerId)
           .collection('transactions')
-          .get();
-      double balance = openingAmount;
-      for (final doc in snap.docs) {
-        final data = doc.data();
-        final amount = (data['amount'] ?? 0).toDouble();
-        if (data['isCredit'] == true) {
-          balance += amount; // Payment OUT / given on credit
-        } else {
-          balance -= amount; // Payment IN / received
-        }
-      }
-      _rememberOutstanding(customerId, balance);
-      return balance;
-    } catch (e) {
-      debugPrint('Error calculating outstanding: $e');
-      return _lastKnownOutstanding['$_selectedShopCollection|$customerId'] ??
-          openingAmount;
-    }
+          .orderBy('createdAt')
+          .snapshots()
+          .map((snap) {
+            double balance = openingAmount;
+            for (final doc in snap.docs) {
+              final data = doc.data();
+              final amount = (data['amount'] ?? 0).toDouble();
+              if (data['isCredit'] == true) {
+                balance += amount; // Payment OUT / given on credit
+              } else {
+                balance -= amount; // Payment IN / received
+              }
+            }
+            _rememberOutstanding(customerId, balance);
+            return balance;
+          }),
+    );
+    _balanceStreams[key] = stream;
+    return stream;
   }
 
   bool _matchesFilter(
@@ -1186,15 +1168,7 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
                   shopCollection: _selectedShopCollection ?? '',
                 ),
               ),
-            ).then((_) {
-              // Recalculate this customer's balance on return, so the list
-              // always matches what the details page just showed.
-              if (!mounted) return;
-              _outstandingCache.removeWhere(
-                (k, _) => k.startsWith('$customerId|'),
-              );
-              setState(() {});
-            });
+            );
           },
           onLongPress: !_isEmployeeLogin
               ? () => _showCustomerOptions(context, customerId, name, isActive)
@@ -1511,19 +1485,15 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
                                 ? data['lastTransaction'] as Timestamp
                                 : null;
 
-                            return FutureBuilder<double>(
+                            return StreamBuilder<double>(
                               key: ValueKey(customerId),
-                              // Last known balance shows instantly; the fresh
-                              // figure replaces it when the server answers.
+                              // Last known balance shows instantly; the live
+                              // figure replaces it and stays up to date.
                               initialData: _lastKnownOutstanding[
                                   '$_selectedShopCollection|$customerId'],
-                              future: _outstandingFor(
+                              stream: _balanceStreamFor(
                                 customerId,
                                 openingAmount,
-                                lastTxn,
-                                data['txnChangedAt'] is Timestamp
-                                    ? data['txnChangedAt'] as Timestamp
-                                    : null,
                               ),
                               builder: (context, outstandingSnapshot) {
                                 final outstandingAmount =

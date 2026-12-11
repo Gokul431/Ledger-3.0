@@ -175,8 +175,16 @@ class _CreateTransactionScreenState extends State<CreateTransactionScreen> {
       // Entries are added up directly (same as the Customer details page);
       // server-side sum queries were unreliable on the client's phones.
       final results = await Future.wait<Object>([
-        txns.get(),
-        customerRef.get(),
+        // Same entries as the Customer details page counts. Ask the server
+        // first so entries made on other phones are included; fall back to
+        // the phone's saved copy only when there is no connection.
+        txns
+            .orderBy('createdAt')
+            .get(const GetOptions(source: Source.server))
+            .catchError((_) => txns.orderBy('createdAt').get()),
+        customerRef
+            .get(const GetOptions(source: Source.server))
+            .catchError((_) => customerRef.get()),
       ]);
       double totalPaymentIn = 0;
       double totalPaymentOut = 0;

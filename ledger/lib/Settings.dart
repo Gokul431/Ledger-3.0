@@ -606,7 +606,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'Version 2.2.0',
+                          // Update with every release (and pubspec.yaml
+                          // version) so the installed build can be identified.
+                          'Version 2.3.0 (build 3, 11 Dec 2026)',
                           style: TextStyle(
                             fontSize: isLandscape ? 13 : 14,
                             fontWeight: FontWeight.w500,

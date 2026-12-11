@@ -2,7 +2,7 @@ name: ledger
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.0.0+2
+version: 2.3.0+3
 
 environment:
   sdk: ^3.9.0
